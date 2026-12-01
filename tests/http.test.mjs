@@ -1550,6 +1550,69 @@ test("the wait timeout includes an in-flight request and returns the retained re
   }
 });
 
+test("a retryable refusal cut off at the wait deadline times out and other cut-offs keep their error", async (t) => {
+  for (const status of [429, 503, 403]) {
+    for (const mode of ["elapsed", "native-abort", "interrupted"]) {
+      await t.test(`${status} ${mode}`, async (t) => {
+        let signalServer;
+        const clientHasHeaders = new Promise((resolve) => {
+          signalServer = resolve;
+        });
+        const fixture = await server(t, (_, response) => {
+          response.writeHead(status, {
+            "Content-Type": "application/problem+json",
+            "Retry-After": "1",
+          });
+          response.write('{"type":"about:blank","detail":"', async () => {
+            if (mode === "native-abort") return;
+            if (mode === "elapsed") await clientHasHeaders;
+            // End the TCP stream without terminating the chunked HTTP body.
+            response.socket.end();
+          });
+        });
+        const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+        // Every case must cut off a body whose headers the client has. Only
+        // the elapsed case moves the observed clock past the deadline, once
+        // the headers arrive; its abort signal is 20 s away. The native-abort
+        // case keeps the clock frozen, so only its 500 ms abort signal can
+        // see the deadline.
+        const started = performance.now();
+        let elapsed = 0;
+        t.mock.method(performance, "now", () => started + elapsed);
+        let headersReceived = false;
+        const original = globalThis.fetch;
+        t.mock.method(globalThis, "fetch", async (...args) => {
+          const response = await original(...args);
+          headersReceived = true;
+          if (mode === "elapsed") {
+            elapsed = 20_001;
+            signalServer();
+          }
+          return response;
+        });
+        const wait = client.waitForReview(orgId, reviewId, {
+          timeoutMs: mode === "native-abort" ? 500 : 20_000,
+        });
+        if (status !== 403 && mode !== "interrupted") {
+          const result = await wait;
+          assert.equal(result.status, "TIMED_OUT");
+          assert.equal(result.review, null);
+        } else {
+          await assert.rejects(
+            wait,
+            (error) =>
+              error instanceof ProoflineError &&
+              error.status === status &&
+              error.type === "urn:proofline:sdk:invalid-response",
+          );
+        }
+        assert(headersReceived);
+        assert.equal(fixture.calls.length, 1);
+      });
+    }
+  }
+});
+
 test("pagination keeps filters and refuses cycles, incomplete metadata and resource bounds", async (t) => {
   let mode = "normal";
   const fixture = await server(t, (request, response) => {

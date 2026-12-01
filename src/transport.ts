@@ -5,6 +5,7 @@ const DEFAULT_BASE_URL = "https://proofline.sh";
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_RETRIES = 3;
 const MAX_RETRY_SECONDS = 60;
+const RETRYABLE_STATUSES = [429, 503];
 const inspect = Symbol.for("nodejs.util.inspect.custom");
 const secrets = new WeakMap<SecretToken, string>();
 
@@ -226,7 +227,11 @@ async function decoded(
     }
   } catch (error) {
     if (error instanceof ProoflineError) throw error;
-    if (response.ok && (signal.aborted || performance.now() >= deadline))
+    // A retryable refusal cut off by the wait deadline times out as success does.
+    const timed =
+      response.ok ||
+      (waitTimeout && RETRYABLE_STATUSES.includes(response.status));
+    if (timed && (signal.aborted || performance.now() >= deadline))
       throw new ProoflineError(
         0,
         waitTimeout
@@ -533,7 +538,7 @@ export class Transport {
       const delay = retryDelay(response.headers.get("Retry-After"), attempt);
       if (
         method !== "GET" ||
-        ![429, 503].includes(response.status) ||
+        !RETRYABLE_STATUSES.includes(response.status) ||
         attempt >= MAX_RETRIES ||
         delay === undefined
       )
